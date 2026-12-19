@@ -55,10 +55,14 @@ import { createResourceAdapter } from "./resources/adapters.js";
 import type { ResourceKind, ResourceAdapter } from "./resources/types.js";
 import {
   type Attachment,
+  type AttachmentTokenEstimate,
   createTextAttachment,
   createImageAttachmentFromData,
   attachDroppedImages,
+  getLargeAttachmentWarning,
 } from "./utils/attachments.js";
+import { getContextLimits } from "./utils/tokens.js";
+import { computeContextOccupancySync, loadFallbackSystemPrompt } from "./commands/context-usage.js";
 import { getAttachment, clearAttachmentRegistry, compactImageAttachments, unregisterAttachment, wasEvicted } from "./utils/attachment-registry.js";
 import { canRetryLastTurn, formatRetryErrorHint, getRandomHint } from "./utils/hints.js";
 import { getClipboardImage, type ClipboardImage } from "./utils/clipboard-image.js";
@@ -77,7 +81,7 @@ import { resolvedCwd } from "./utils/fs.js";
 import { formatWorkspaceSegment } from "./utils/workspace-label.js";
 import { formatTerminalTitle, type TerminalTitle } from "./utils/terminal-title.js";
 import { basename } from "node:path";
-import { expandFileMentions } from "./utils/file-mentions.js";
+import { expandFileMentions, estimateMentionedFilesForWarning } from "./utils/file-mentions.js";
 import { terminalRelativePaths } from "./utils/display-path.js";
 import { openTarget } from "./utils/open-target.js";
 import { subscribeClipboardCopy, writeClipboard, type ClipboardNotice } from "./ink/termio/clipboard.js";
@@ -217,8 +221,9 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
   const [focusedToolId, setFocusedToolId] = useState<string | null>(null);
   const [showPlanDetail, setShowPlanDetail] = useState(false);
   const [showThinking, setShowThinking] = useState(initialConfig.showThinking ?? false);
-  const [, setAttachments] = useState<Attachment[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
   const attachmentsRef = useRef<Attachment[]>([]);
+  const [mentionTokenEstimates, setMentionTokenEstimates] = useState<AttachmentTokenEstimate[]>([]);
   const updateAttachments = useCallback((next: Attachment[] | ((prev: Attachment[]) => Attachment[])) => {
     const updated = typeof next === "function" ? next(attachmentsRef.current) : next;
     attachmentsRef.current = updated;
@@ -426,6 +431,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
     turnStartTime,
     lastTurnDurationMs,
     outputTokensPerSecond,
+    retryStatus,
     contextPercent,
     isGenerationPaused,
     togglePause,
@@ -484,13 +490,20 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
   ], [feedback, error, retryActionHint, mcpAuthWarning, mcpStartupWarnings, startupWarning]);
   const [copyNotice, setCopyNotice] = useState<ClipboardNotice | null>(null);
   const [queuedCommandNotice, setQueuedCommandNotice] = useState<string | null>(null);
+  const [scrolledAway, setScrolledAway] = useState(false);
   const [hasNewOutput, setHasNewOutput] = useState(false);
   const markerPressedRef = useRef(false);
-  usePointerMotion(hasNewOutput);
-  const { hovered: markerHovered, ...markerHoverHandlers } = useHover(hasNewOutput);
+  usePointerMotion(scrolledAway);
+  const { hovered: markerHovered, ...markerHoverHandlers } = useHover(scrolledAway);
   const handleNewContentWhileScrolledUp = useCallback(() => setHasNewOutput(true), []);
+  const handleScrollStateSync = useCallback((away: boolean) => {
+    setScrolledAway(away);
+    if (!away) setHasNewOutput(false);
+  }, []);
+  const handleScrollAwayFromBottom = useCallback(() => setScrolledAway(true), []);
   const handleScrollToBottom = useCallback(() => {
     markerPressedRef.current = false;
+    setScrolledAway(false);
     setHasNewOutput(false);
   }, []);
   const queuedCommandNoticeTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -901,6 +914,71 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
   // "attach a second copy of the same thing" — similar to Claude Code's
   // double-paste-to-expand.
   const lastPasteRef = useRef<{ text: string; attachmentId: number } | null>(null);
+  const [fallbackSystemPrompt, setFallbackSystemPrompt] = useState("");
+  useEffect(() => {
+    if (conversation?.getSystemPrompt?.() !== undefined || config.systemPrompt !== undefined) return;
+    let cancelled = false;
+    void loadFallbackSystemPrompt().then((prompt) => {
+      if (!cancelled) setFallbackSystemPrompt(prompt);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [conversation, config.systemPrompt]);
+
+  const remainingContextTokens = useMemo(() => {
+    const explicitWindow = conversation?.getContextWindow?.();
+    const { maxTokens } = getContextLimits(config.model, explicitWindow);
+    const { usedTokens } = computeContextOccupancySync(
+      { config, conversation, toolRegistry },
+      fallbackSystemPrompt,
+    );
+    return Math.max(0, maxTokens - usedTokens);
+  }, [
+    config,
+    conversation,
+    toolRegistry,
+    fallbackSystemPrompt,
+    messages.length,
+    tokenUsage.inputTokens,
+    tokenUsage.outputTokens,
+    mcpServers.length,
+    skillCommands.length,
+  ]);
+
+  useEffect(() => {
+    if (!input.includes("@")) {
+      setMentionTokenEstimates((prev) => (prev.length === 0 ? prev : []));
+      return;
+    }
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      void estimateMentionedFilesForWarning(input, {
+        cwd: process.cwd(),
+        remainingTokens: remainingContextTokens,
+      }).then((estimates) => {
+        if (!cancelled) setMentionTokenEstimates(estimates);
+      }).catch(() => {
+        if (!cancelled) setMentionTokenEstimates([]);
+      });
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [input, remainingContextTokens]);
+
+  const attachmentWarning = useMemo(() => {
+    const candidates: AttachmentTokenEstimate[] = [
+      ...attachments.map((a) => ({
+        name: a.kind === "paste" ? `Pasted #${a.id}` : a.summary,
+        kind: a.kind,
+        estimatedTokens: a.estimatedTokens,
+      })),
+      ...mentionTokenEstimates,
+    ];
+    return getLargeAttachmentWarning(candidates, remainingContextTokens);
+  }, [attachments, mentionTokenEstimates, remainingContextTokens]);
   const [psResponse, setPsResponse] = useState<string | undefined>();
   const [psLoading, setPsLoading] = useState(false);
 
@@ -2277,13 +2355,18 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
         height={documentHeight}
         stickToBottom={false}
         controls={docControls}
+        onScrollStateSync={handleScrollStateSync}
         onNewContentWhileScrolledUp={handleNewContentWhileScrolledUp}
+        onScrollAwayFromBottom={handleScrollAwayFromBottom}
         onScrollToBottom={handleScrollToBottom}
         marker={
-          hasNewOutput ? (() => {
+          scrolledAway ? (() => {
             const theme = getTheme();
             const bg = theme.userBg ?? "#2d2d2d";
-            const label = joinHints(["↓ New output", formatKeybinding(keybindings, "scrollBottom")]);
+            const label = joinHints([
+              hasNewOutput ? "↓ New output" : "↓ Jump to bottom",
+              formatKeybinding(keybindings, "scrollBottom"),
+            ]);
             return (
               <Box
                 flexGrow={1}
@@ -2435,6 +2518,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
                 showThinking={showThinking}
                 isPaused={isGenerationPaused}
                 thinkingShortcut={formatUsableKeybinding(keybindings, "toggleThinking", enhancedKeyboard)}
+                retry={retryStatus}
               />
               {hasSubagents && (
                 <Box marginTop={1} paddingLeft={2} flexWrap="wrap" key={subagentSurface.revision}>
@@ -2674,6 +2758,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
             onSubmit={handleSubmit}
             onPaste={handlePaste}
             canExpandPaste={lastPasteRef.current !== null}
+            attachmentWarning={attachmentWarning}
             onRemoveAttachment={(id?: number) => {
               composerEditVersionRef.current++;
               updateAttachments((prev) => (id !== undefined ? prev.filter((a) => a.id !== id) : prev.slice(0, -1)));
