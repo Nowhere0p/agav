@@ -22,8 +22,6 @@ const PREVIEW_HALF = 19_000;
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_LIVE_LINE_BUFFER = 4096;
 
-export { sanitizeLiveOutputLine };
-
 function utf8Prefix(buffer: Buffer, bytes: number): string {
   // Streaming decode omits an incomplete final codepoint rather than replacing it.
   return new TextDecoder().decode(buffer.subarray(0, bytes), { stream: true });

@@ -31,7 +31,8 @@ import { mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeSync } fr
 import { spawn, execFile } from "node:child_process";
 import { dirname, join } from "node:path";
 import { platform, tmpdir } from "node:os";
-import { shellTool, sanitizeLiveOutputLine } from "../tools/shell.js";
+import { shellTool } from "../tools/shell.js";
+import { sanitizeLiveOutputLine } from "../utils/session-preview.js";
 import { runInSandbox } from "../utils/sandbox.js";
 
 const directories = new Set<string>();
