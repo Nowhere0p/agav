@@ -56,51 +56,14 @@ class ShellOutput {
 
   private emitLiveLine(text: string, stream: "stdout" | "stderr"): void {
     if (!this.onLine || !this.liveEnabled) return;
-    const prevBuffer = this.lineBuffers[stream];
-
-    let foundBreak = false;
-    let tailStart = 0;
-    for (let i = text.length - 1; i >= 0; i--) {
-      const code = text.charCodeAt(i);
-      if (code === 10 || code === 13) {
-        tailStart = i + 1;
-        foundBreak = true;
-        break;
-      }
-    }
-
-    if (!foundBreak) {
-      if (prevBuffer.length >= MAX_LIVE_LINE_BUFFER) return;
-      const room = MAX_LIVE_LINE_BUFFER - prevBuffer.length;
-      const nextBuffer = prevBuffer + (text.length > room ? text.slice(0, room) : text);
-      this.lineBuffers[stream] = nextBuffer;
-      const cleaned = sanitizeLiveOutputLine(nextBuffer);
-      if (cleaned && cleaned !== this.lastEmittedLine) {
-        this.lastEmittedLine = cleaned;
-        this.onLine(cleaned);
-      }
-      return;
-    }
-
-    const rawTail = text.slice(tailStart, tailStart + MAX_LIVE_LINE_BUFFER);
-    this.lineBuffers[stream] = rawTail;
-
-    let end = text.length;
-    while (true) {
-      let start = end;
-      while (start > 0) {
-        const code = text.charCodeAt(start - 1);
-        if (code === 10 || code === 13) break;
-        start--;
-      }
-      const sliceEnd = Math.min(end, start + MAX_LIVE_LINE_BUFFER);
-      const segment = text.slice(start, sliceEnd);
-      const rawSegment = start === 0
-        ? (prevBuffer.length >= MAX_LIVE_LINE_BUFFER
-          ? prevBuffer
-          : prevBuffer + segment.slice(0, MAX_LIVE_LINE_BUFFER - prevBuffer.length))
-        : segment;
-      const cleaned = sanitizeLiveOutputLine(rawSegment);
+    const budget = MAX_LIVE_LINE_BUFFER * 2;
+    const combined = text.length >= budget
+      ? text.slice(-budget)
+      : (this.lineBuffers[stream] + text).slice(-budget);
+    const parts = combined.split(/[\r\n]/);
+    this.lineBuffers[stream] = parts.at(-1)!.slice(0, MAX_LIVE_LINE_BUFFER);
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const cleaned = sanitizeLiveOutputLine(parts[i]!);
       if (cleaned) {
         if (cleaned !== this.lastEmittedLine) {
           this.lastEmittedLine = cleaned;
@@ -108,8 +71,6 @@ class ShellOutput {
         }
         break;
       }
-      if (start === 0) break;
-      end = start - 1;
     }
   }
 
