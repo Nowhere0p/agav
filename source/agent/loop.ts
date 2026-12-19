@@ -48,13 +48,10 @@ export type AgentEvent =
   | { type: "usage"; inputTokens: number; outputTokens: number; cacheReadTokens?: number; cacheWriteTokens?: number }
   | { type: "error"; error: Error; reason?: "iterations_exhausted" | "provider_idle_timeout" };
 
-/** Minimum interval between live `tool_output` events per running tool call. */
+/** Minimum interval between `tool_output` events per call. */
 export const TOOL_OUTPUT_THROTTLE_MS = 200;
 
-/**
- * Coalesces high-frequency `onOutput` callbacks per tool call so the loop emits
- * at most one update every `throttleMs`, keeping only the latest line.
- */
+/** Coalesce `onOutput` updates per tool call to at most once per `throttleMs`. */
 function createThrottledOutputForwarder(
   push: (toolCallId: string, output: string) => void,
   throttleMs = TOOL_OUTPUT_THROTTLE_MS,
@@ -326,6 +323,8 @@ interface LoopParams {
     /** Assign known text blocks to components (a skill's instructions and arguments, for example). */
     claimText?: TextClaim;
   };
+  /** Forward throttled `run_command` output via `tool_output` events. */
+  liveToolOutput?: boolean;
 }
 
 /** Instruction for compaction summaries; shared with the manual `/compact` command. */
@@ -1175,16 +1174,18 @@ export async function* runAgentLoop(
           resolve();
         }
       };
-      const outputForwarder = createThrottledOutputForwarder((toolCallId, output) => {
-        pendingOutputs.set(toolCallId, output);
-        wakeOutputConsumer();
-      });
+      const outputForwarder = params.liveToolOutput
+        ? createThrottledOutputForwarder((toolCallId, output) => {
+            pendingOutputs.set(toolCallId, output);
+            wakeOutputConsumer();
+          })
+        : null;
 
       const execPromise = Promise.all(
         entries.map(async (entry) => {
           const result = await toolRegistry.execute(entry.name, entry.input, {
             signal,
-            ...(entry.name === "run_command" ? { onOutput: outputForwarder.forCall(entry.id) } : {}),
+            ...(outputForwarder && entry.name === "run_command" ? { onOutput: outputForwarder.forCall(entry.id) } : {}),
             ...(dispatchContext ? { conversation: dispatchContext, systemPrompt, systemPromptSegments: attribution?.systemPromptSegments, permissionMode } : {}),
             // Host-supplied, never from tool input.
             ...(entry.name === "run_background_job" && params.headless === true ? { headless: true } : {}),
@@ -1206,7 +1207,7 @@ export async function* runAgentLoop(
         }),
       ).finally(() => {
         batchDone = true;
-        outputForwarder.dispose();
+        outputForwarder?.dispose();
         wakeOutputConsumer();
       });
 
@@ -1224,7 +1225,7 @@ export async function* runAgentLoop(
           });
         }
       } finally {
-        outputForwarder.dispose();
+        outputForwarder?.dispose();
       }
 
       const execResults = await execPromise;

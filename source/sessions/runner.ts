@@ -349,6 +349,7 @@ export function startSessionExecution(id: string, deps: SessionExecutionDeps): S
         iterationsBudget, signal: controller.signal, providerIdleTimeout: config.providerIdleTimeout,
         drainSteers: (options?: SteerDrainOptions) => drainSessionSteers(id, initial.generation, undefined, options, deps.store),
         usageAttribution: { onRequest: addUsageAttribution, systemPromptSegments: initial.systemPromptSegments },
+        liveToolOutput: true,
       })) {
         eventLines += JSON.stringify({
           sequence: ++sequence, generation: initial.generation, at: new Date().toISOString(),

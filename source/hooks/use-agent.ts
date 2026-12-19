@@ -72,6 +72,7 @@ function endsRetry(event: AgentEvent): boolean {
     case "compacted":
     case "tool_call_start":
     case "tool_call_input_delta":
+    case "tool_output":
     case "tool_confirmation_request":
     case "tool_result":
     case "assistant_message_complete":
@@ -1623,6 +1624,7 @@ export function useAgent(
             requestManualContextWindow,
             providerIdleTimeout: configRef.current.providerIdleTimeout,
             usageAttribution: { onRequest: addUsageAttribution, systemPromptSegments },
+            liveToolOutput: true,
           });
 
           for await (const event of loop) {

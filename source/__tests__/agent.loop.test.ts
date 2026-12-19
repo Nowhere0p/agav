@@ -1622,6 +1622,7 @@ describe("runAgentLoop", () => {
           model: "gpt-4",
           permissionMode: "auto-accept",
           iterationsBudget: { remaining: 5, total: 5 },
+          liveToolOutput: true,
         }),
       );
 
@@ -1638,5 +1639,41 @@ describe("runAgentLoop", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("does not attach onOutput or emit tool_output unless liveToolOutput is enabled", async () => {
+    const provider = new MockProvider([
+      [
+        { type: "tool_call_start", toolCallId: "sh-2", toolName: "run_command" },
+        { type: "tool_call_delta", toolCallId: "sh-2", argsJson: JSON.stringify({ command: "echo hi" }) },
+        { type: "message_end", stopReason: "tool_use" },
+      ],
+      [{ type: "text_delta", text: "done" }, { type: "message_end", stopReason: "end_turn" }],
+    ]);
+
+    const conversation = new ConversationState();
+    conversation.setModel("gpt-4");
+    conversation.addUserMessage("say hi");
+
+    const execute = vi.fn(async (_input, context) => {
+      expect(context?.onOutput).toBeUndefined();
+      return { output: "hi", isError: false };
+    });
+    const toolRegistry = new ToolRegistry();
+    toolRegistry.register(createTool("run_command", execute));
+
+    const events = await collectEvents(
+      runAgentLoop({
+        provider,
+        conversation,
+        toolRegistry,
+        model: "gpt-4",
+        permissionMode: "auto-accept",
+        iterationsBudget: { remaining: 5, total: 5 },
+      }),
+    );
+
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(events.some((e) => e.type === "tool_output")).toBe(false);
   });
 });
