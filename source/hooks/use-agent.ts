@@ -1,5 +1,5 @@
 import { useState, useCallback, useRef, useEffect } from "react";
-import { useApp } from "../ink/index.js";
+import { useApp, subscribeToAnimationClock } from "../ink/index.js";
 import type { DisplayMessage } from "../components/message-list.js";
 import { formatKeyStroke } from "../config/keybindings.js";
 import { ELAPSED_SHOW_AFTER_MS, type ToolCallInfo } from "../components/tool-call-display.js";
@@ -74,6 +74,7 @@ function endsRetry(event: AgentEvent): boolean {
     case "tool_call_input_delta":
     case "tool_output":
     case "tool_confirmation_request":
+    case "tool_output":
     case "tool_result":
     case "assistant_message_complete":
     case "turn_complete":
@@ -184,6 +185,41 @@ export function messagesToDisplay(msgs: Message[]): DisplayMessage[] {
     }
   }
   return displayMsgs;
+}
+
+/** A transcript entry with no conversation message behind it, such as `/watch` or `!cmd` output. */
+export interface DisplayOnlyEntry {
+  message: DisplayMessage;
+  /** The conversation's messages when the entry was added. */
+  after: Message[];
+}
+
+/**
+ * Rebuild the transcript from `messages` with each display-only entry back in place: after
+ * the latest message that preceded it and is still in the conversation, either the same
+ * object or a copy that compaction kept, matched by what the transcript shows for it. So
+ * entries stay put when nothing changed, follow the turns that compaction kept, and stay
+ * at the end when later turns were removed. An entry whose earlier messages were all
+ * compacted away goes first.
+ */
+export function messagesWithDisplayOnly(messages: Message[], entries: DisplayOnlyEntry[]): DisplayMessage[] {
+  const shown = messages.map((message) => messagesToDisplay([message]));
+  const signature = (display: DisplayMessage[]) => display.map((entry) => `${entry.role}\n${entry.content}`).join("\n\n");
+  const indexOf = new Map(messages.map((message, index) => [message, index]));
+  // Later duplicates overwrite earlier ones, so a repeated text matches its latest copy.
+  const indexOfShown = new Map<string, number>();
+  shown.forEach((display, index) => { if (display.length > 0) indexOfShown.set(signature(display), index); });
+  const placed = new Map<number, DisplayMessage[]>();
+  for (const entry of entries) {
+    let at = -1;
+    for (let i = entry.after.length - 1; i >= 0 && at < 0; i--) {
+      const earlier = entry.after[i]!;
+      const display = indexOf.has(earlier) ? undefined : messagesToDisplay([earlier]);
+      at = indexOf.get(earlier) ?? (display && display.length > 0 ? indexOfShown.get(signature(display)) ?? -1 : -1);
+    }
+    placed.set(at, [...(placed.get(at) ?? []), entry.message]);
+  }
+  return [...(placed.get(-1) ?? []), ...shown.flatMap((display, index) => [...display, ...(placed.get(index) ?? [])])];
 }
 
 /**
@@ -301,12 +337,36 @@ interface UseAgentReturn {
   transcriptRevision: number;
   turnStartTime: number | null;
   lastTurnDurationMs: number | null;
+  lastTurnOutcome?: { id: number; durationMs: number; cancelled: boolean } | null;
   outputTokensPerSecond: number | null;
   /** The provider retry being waited on, shown as one live line instead of a transcript entry per attempt. */
   retryStatus: RetryStatus | null;
   /** Context window fill as a whole percentage; undefined when the window or the usage is unknown. */
   contextPercent: number | undefined;
   iterationsBudget?: { remaining: number; total: number };
+}
+
+/**
+ * Wrap a setter so `queue` delivers only the latest value, once per shared
+ * animation-clock tick. Calling the setter itself applies at once and drops a queued value.
+ */
+function clockPaced<T>(apply: (value: T) => void) {
+  let queued: { value: T } | undefined;
+  let unsubscribe: (() => void) | undefined;
+  const cancel = () => {
+    unsubscribe?.();
+    unsubscribe = undefined;
+    queued = undefined;
+  };
+  const set = (value: T) => {
+    cancel();
+    apply(value);
+  };
+  const queue = (value: T) => {
+    queued = { value };
+    unsubscribe ??= subscribeToAnimationClock(() => set(queued!.value));
+  };
+  return Object.assign(set, { queue, cancel });
 }
 
 /** Own the agent lifecycle, conversation state, tool events, persistence, and confirmations. */
@@ -325,12 +385,16 @@ export function useAgent(
 ): UseAgentReturn {
   const { resetDisplay } = useApp();
   const [messages, setMessages] = useState<DisplayMessage[]>([]);
-  const [streamingText, setStreamingText] = useState("");
+  const [streamingText, applyStreamingText] = useState("");
+  const [setStreamingText] = useState(() => clockPaced(applyStreamingText));
+  useEffect(() => setStreamingText.cancel, [setStreamingText]);
   const [thinkingText, setThinkingText] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [turnStartTime, setTurnStartTime] = useState<number | null>(null);
   const turnStartTimeRef = useRef<number | null>(null);
   const [lastTurnDurationMs, setLastTurnDurationMs] = useState<number | null>(null);
+  const turnOutcomeSeqRef = useRef(0);
+  const [lastTurnOutcome, setLastTurnOutcome] = useState<{ id: number; durationMs: number; cancelled: boolean } | null>(null);
   const [outputSpeed, setOutputSpeed] = useState<number | null>(null);
   const [retryStatus, setRetryStatus] = useState<RetryStatus | null>(null);
   /** Set turn start time in both state (for UI) and ref (for synchronous reads). */
@@ -339,11 +403,13 @@ export function useAgent(
     setTurnStartTime(ts);
   }, []);
   /** Finalize the turn timer: compute duration from the ref, then clear both. Returns the duration, if the timer was running. */
-  const finalizeTurnTimer = useCallback((): number | null => {
+  const finalizeTurnTimer = useCallback((cancelled = false): number | null => {
     const start = turnStartTimeRef.current;
     const duration = start === null ? null : Date.now() - start;
     if (duration !== null) {
       setLastTurnDurationMs(duration);
+      turnOutcomeSeqRef.current += 1;
+      setLastTurnOutcome({ id: turnOutcomeSeqRef.current, durationMs: duration, cancelled });
     }
     turnStartTimeRef.current = null;
     setTurnStartTime(null);
@@ -505,6 +571,19 @@ export function useAgent(
     },
     onError: error => setError(error.message),
   });
+  // A worker-owned turn ends when its attachment stops being live with a terminal status
+  // (not when the user detaches). Finalize the turn timer as the local paths do, so the
+  // turn's duration and outcome (and the attention bell) see it.
+  const workerTurnLiveRef = useRef(attachment.live);
+  useEffect(() => {
+    const wasLive = workerTurnLiveRef.current;
+    workerTurnLiveRef.current = attachment.live;
+    const status = attachment.snapshot?.record.status;
+    if (wasLive && !attachment.live && attachment.attached && status
+        && ["completed", "failed", "interrupted", "cancelled"].includes(status) && turnStartTimeRef.current !== null) {
+      finalizeTurnTimer(status === "cancelled");
+    }
+  }, [attachment.live, attachment.attached, attachment.snapshot, finalizeTurnTimer]);
   const attachmentRef = useRef(attachment);
   attachmentRef.current = attachment;
   const attachedConfirmationRef = useRef<PendingConfirmation | null>(null);
@@ -517,6 +596,9 @@ export function useAgent(
   } else attachedConfirmationRef.current = null;
 
 
+  /** Entries added with addDisplayMessage, kept across transcript rebuilds for this conversation. */
+  const displayOnlyMessagesRef = useRef<DisplayOnlyEntry[]>([]);
+
   const refreshDisplay = useCallback(() => {
     // Erase the screen through Ink rather than writing RIS ourselves.
     // A hard reset drops the alternate screen buffer, mouse tracking and
@@ -524,8 +606,7 @@ export function useAgent(
     // to the terminal's native scrollback and lost its own wheel scrolling the
     // first time anything called refreshDisplay().
     resetDisplay();
-    const displayMsgs = messagesToDisplay(conversationRef.current.getMessages());
-    setMessages(displayMsgs);
+    setMessages(messagesWithDisplayOnly(conversationRef.current.getMessages(), displayOnlyMessagesRef.current));
     setTranscriptRevision((revision) => revision + 1);
   }, [resetDisplay]);
 
@@ -846,6 +927,7 @@ export function useAgent(
   }, []);
 
   const addDisplayMessage = useCallback((msg: DisplayMessage) => {
+    displayOnlyMessagesRef.current.push({ message: msg, after: conversationRef.current.getMessages() });
     setMessages((prev) => [...prev, msg]);
   }, []);
 
@@ -855,6 +937,7 @@ export function useAgent(
     attachment.detach();
     invalidateContinuation();
     sessionRevisionRef.current++;
+    displayOnlyMessagesRef.current = [];
     setMessages([]);
     conversationRef.current = new ConversationState(true);
     conversationRef.current.setModel(configRef.current.model);
@@ -1089,6 +1172,7 @@ export function useAgent(
     attachment.detach();
     invalidateContinuation();
     sessionRevisionRef.current++;
+    displayOnlyMessagesRef.current = [];
     conversationRef.current = new ConversationState(true);
     conversationRef.current.setModel(configRef.current.model);
     // Attachment records are process-local. Forget the prior session before
@@ -1597,6 +1681,7 @@ export function useAgent(
 
           const loop = runAgentLoop({
             provider,
+            liveToolOutput: true,
             conversation: turnConversation,
             toolRegistry: toolRegistryRef.current,
             model: config.model,
@@ -1624,7 +1709,6 @@ export function useAgent(
             requestManualContextWindow,
             providerIdleTimeout: configRef.current.providerIdleTimeout,
             usageAttribution: { onRequest: addUsageAttribution, systemPromptSegments },
-            liveToolOutput: true,
           });
 
           for await (const event of loop) {
@@ -1648,7 +1732,7 @@ export function useAgent(
               case "streaming_text":
                 responseFirstTokenAt ??= Date.now();
                 currentText += event.text;
-                setStreamingText(currentText);
+                setStreamingText.queue(currentText);
                 break;
 
               case "compacted":
@@ -1745,19 +1829,13 @@ export function useAgent(
                 }
                 const resolvedInput = resultToolCallId ? toolInputsRef.current.get(resultToolCallId) : undefined;
                 turnActivity.recordToolResult(resultToolName, resolvedInput, resultIsError);
+                // The transcript shows the finished call from here on (the message added
+                // below); keeping its row too would show it twice until the next response ends.
                 setToolCalls((prev) => {
-                  let matched = false;
-                  return prev.map((tc) => {
-                    if (matched) return tc;
-                    const isMatch = resultToolCallId
-                      ? tc.toolCallId === resultToolCallId
-                      : tc.toolName === resultToolName && tc.status === "running";
-                    if (isMatch) {
-                      matched = true;
-                      return { ...tc, status: resultIsError ? "error" as const : "done" as const, result: resultOutput, latestOutput: undefined };
-                    }
-                    return tc;
-                  });
+                  const index = prev.findIndex((tc) => resultToolCallId
+                    ? tc.toolCallId === resultToolCallId
+                    : tc.toolName === resultToolName && tc.status === "running");
+                  return index === -1 ? prev : [...prev.slice(0, index), ...prev.slice(index + 1)];
                 });
                 setMessages((prev) => [
                   ...prev,
@@ -1828,7 +1906,7 @@ export function useAgent(
                   ]);
                 }
                 setIsLoading(false);
-                showTurnSummary(finalizeTurnTimer(), false);
+                showTurnSummary(finalizeTurnTimer(false), false);
                 setSubagentStates([]);
                 setToolCalls([]);
                 setTokenUsage((currentUsage) => {
@@ -1972,7 +2050,7 @@ export function useAgent(
                   },
                 ]);
                 setIsLoading(false);
-                showTurnSummary(finalizeTurnTimer(), true);
+                showTurnSummary(finalizeTurnTimer(false), true);
                 break;
               }
             }
@@ -2006,7 +2084,7 @@ export function useAgent(
             ]);
           }
           setIsLoading(false);
-          showTurnSummary(finalizeTurnTimer(), true);
+          showTurnSummary(finalizeTurnTimer(abortController.signal.aborted), true);
         }
 
         // A cancelled explicit skill still spent tokens and produced a tool result.
@@ -2164,7 +2242,7 @@ export function useAgent(
           }
         } finally {
           setIsLoading(false);
-          finalizeTurnTimer();
+          finalizeTurnTimer(abortController.signal.aborted);
           setSubagentStates([]);
           setStreamingText("");
           activeToolCallsRef.current = [];
@@ -2381,6 +2459,7 @@ export function useAgent(
     transcriptRevision,
     turnStartTime,
     lastTurnDurationMs,
+    lastTurnOutcome,
     outputTokensPerSecond: outputSpeed,
     retryStatus,
     contextPercent: contextFillPercent(reportedContextTokens ?? estimatedContextTokens, config.model, conversation),

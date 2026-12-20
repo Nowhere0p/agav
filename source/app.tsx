@@ -79,7 +79,7 @@ import { getSandboxName, isSandboxRequired, runInSandbox } from "./utils/sandbox
 import { getCurrentBranchLabel } from "./utils/git.js";
 import { resolvedCwd } from "./utils/fs.js";
 import { formatWorkspaceSegment } from "./utils/workspace-label.js";
-import { formatTerminalTitle, type TerminalTitle } from "./utils/terminal-title.js";
+import { formatTerminalTitle, type TerminalBell, type TerminalTitle, type TerminalTitleActivity } from "./utils/terminal-title.js";
 import { basename } from "node:path";
 import { expandFileMentions, estimateMentionedFilesForWarning } from "./utils/file-mentions.js";
 import { terminalRelativePaths } from "./utils/display-path.js";
@@ -117,6 +117,8 @@ interface Props {
   exitSummaryRef?: { current: (() => SessionExitSummary) | null };
   /** Window/tab title handle; absent when titles are off or stdout is not a terminal. */
   terminalTitle?: TerminalTitle;
+  /** Terminal BEL writer; absent when stdout is not a terminal. */
+  terminalBell?: TerminalBell;
 }
 
 interface QueuedRequest {
@@ -129,7 +131,17 @@ interface QueuedRequest {
 let sysMessageId = 0;
 /** How long the "Press Ctrl+C again to exit" notice waits for the second press. */
 const EXIT_CONFIRM_MS = 3000;
+const LONG_TURN_BELL_MS = 30_000;
+/** No bell for a confirmation this soon after the user answered one: they're evidently at the terminal. */
+const ATTENTION_BELL_QUIET_MS = 10_000;
 const AUTO_ACCEPT_NOTICE = "Auto-accept is on for this session. Turn it off with /permission ask.";
+/** Start of the warning shown when a /customize layout could not be saved. */
+const STATUS_BAR_SAVE_FAILED = "Could not save the status bar layout";
+
+/** Drop earlier status bar save warnings: a later save either fixed the problem or reports it again. */
+function withoutStatusBarSaveWarning(notices: SessionNotice[]): SessionNotice[] {
+  return notices.filter((notice) => !notice.text.startsWith(STATUS_BAR_SAVE_FAILED));
+}
 
 // One ToolConfirm per confirmation request, so no editor or selection state carries over to the next
 // prompt. Keyed on the request object: two queued requests can carry the same tool and input.
@@ -155,7 +167,7 @@ function unrestoredTileNotice(ids: number[]): string {
 }
 
 /** Render the interactive terminal UI and coordinate command, tool, and subagent views. */
-export default function App({ config: initialConfig, keybindings, resumeMessages, resumeSessionId, resumeTokenUsage, resumeUsageAttribution, resumeCompacted, resumeExportContext, resumeSessionName, resumePermissionMode, resumeDraft, resumeRuntime, repoBranch, enhancedKeyboard = false, showChangelogOnLaunch = false, startupWarning, shutdownRef, detachedSessionRef, exitSummaryRef, terminalTitle }: Props) {
+export default function App({ config: initialConfig, keybindings, resumeMessages, resumeSessionId, resumeTokenUsage, resumeUsageAttribution, resumeCompacted, resumeExportContext, resumeSessionName, resumePermissionMode, resumeDraft, resumeRuntime, repoBranch, enhancedKeyboard = false, showChangelogOnLaunch = false, startupWarning, shutdownRef, detachedSessionRef, exitSummaryRef, terminalTitle, terminalBell }: Props) {
 
   const [input, setInput] = useState("");
   // Hand a restored draft to the composer after mount: a value the prompt did not
@@ -430,6 +442,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
     getExitSummary,
     turnStartTime,
     lastTurnDurationMs,
+    lastTurnOutcome,
     outputTokensPerSecond,
     retryStatus,
     contextPercent,
@@ -450,10 +463,45 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
   }, [isLoading]);
   const workspaceLabel = formatWorkspaceSegment(basename(process.cwd()), branchLabel);
 
-  const titleActivity = pendingConfirmation || pendingContextWindowRequest ? "confirm" : isLoading ? "running" : "idle";
+  const titleActivity: TerminalTitleActivity = pendingConfirmation || pendingContextWindowRequest ? "confirm" : isLoading ? "running" : "idle";
+  const prevTitleActivityRef = useRef<TerminalTitleActivity>("idle");
+  const lastBellTurnOutcomeIdRef = useRef<number | undefined>(lastTurnOutcome?.id);
+  const prevIsLoadingRef = useRef<boolean>(isLoading);
+  const lastConfirmEndedAtRef = useRef<number | undefined>(undefined);
+
   useEffect(() => {
     terminalTitle?.set(formatTerminalTitle(sessionName, banner.projectDir ?? resolvedCwd(), titleActivity));
   }, [terminalTitle, sessionName, titleActivity, banner.projectDir]);
+
+  useEffect(() => {
+    const prevActivity = prevTitleActivityRef.current;
+    prevTitleActivityRef.current = titleActivity;
+
+    const wasLoading = prevIsLoadingRef.current;
+    prevIsLoadingRef.current = isLoading;
+
+    const attentionBell = config.attentionBell ?? "off";
+    const ring = terminalBell ?? terminalTitle?.bell;
+
+    const enteredConfirm = prevActivity !== "confirm" && titleActivity === "confirm";
+    if (prevActivity === "confirm" && titleActivity !== "confirm") lastConfirmEndedAtRef.current = Date.now();
+    // A response asks for each of its tool calls in turn, so the next prompt follows the
+    // user's answer at once; only ring when they haven't just answered one.
+    const justAnswered = lastConfirmEndedAtRef.current !== undefined
+      && Date.now() - lastConfirmEndedAtRef.current < ATTENTION_BELL_QUIET_MS;
+    let longTurnEnded = false;
+    if (lastTurnOutcome && lastTurnOutcome.id !== lastBellTurnOutcomeIdRef.current) {
+      lastBellTurnOutcomeIdRef.current = lastTurnOutcome.id;
+      longTurnEnded = !lastTurnOutcome.cancelled && lastTurnOutcome.durationMs > LONG_TURN_BELL_MS;
+    } else if (lastTurnOutcome === undefined && wasLoading && !isLoading && lastTurnDurationMs !== null && lastTurnDurationMs !== undefined) {
+      longTurnEnded = lastTurnDurationMs > LONG_TURN_BELL_MS;
+    }
+
+    if (!ring || attentionBell === "off") return;
+    if ((enteredConfirm && !justAnswered) || (attentionBell === "always" && longTurnEnded)) {
+      ring();
+    }
+  }, [titleActivity, isLoading, lastTurnOutcome, lastTurnDurationMs, config.attentionBell, terminalBell, terminalTitle]);
 
   const [systemMessages, setSystemMessages] = useState<DisplayMessage[]>([]);
   const [feedback, setFeedback] = useState<SessionNotice[]>([]);
@@ -1495,7 +1543,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
       return;
     }
     if (match.action === "showKeybindings" && !pendingConfirmation) {
-      setSystemMessages([{ id: `sys-${++sysMessageId}`, role: "system", content: formatKeybindings(keybindings) }]);
+      setSystemMessages([{ id: `sys-${++sysMessageId}`, role: "system", content: formatKeybindings(keybindings), plainText: true }]);
       return;
     }
     if (match.action === "clearScreen" && !pendingConfirmation) {
@@ -1827,6 +1875,7 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
             provider: activeProvider ?? undefined,
             getModelSelectionVersion: () => modelSelectionVersion.current,
             getEffectivePermissionMode,
+            keybindings,
             detachSession: detachCurrentSession,
             setModel: (model: string) => {
               // Enforce the org policy on interactive model changes (/model,
@@ -2683,8 +2732,12 @@ export default function App({ config: initialConfig, keybindings, resumeMessages
                 try {
                   const { saveStatusBarLayout } = await import("./config/config.js");
                   await saveStatusBarLayout(toStore);
-                } catch {
-                  // Never let a persistence failure break the session.
+                  setFeedback(withoutStatusBarSaveWarning);
+                } catch (error) {
+                  // ConfigLockTimeoutError has no `code`, so name the reason only when there is one.
+                  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+                  setFeedback(withoutStatusBarSaveWarning);
+                  reportNotice(`${STATUS_BAR_SAVE_FAILED}${typeof code === "string" ? ` (${code})` : ""}. It applies to this session only.`, "warning");
                 }
               })();
               const resolve = customizeTUIResolveRef.current;

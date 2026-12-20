@@ -277,6 +277,8 @@ interface LoopParams {
   backgroundPermissionMode?: PermissionMode;
   /** Host is non-interactive (print/run mode); background actions then need an explicit headless grant. */
   headless?: boolean;
+  /** Emit `tool_output` events with run_command's latest output line, for hosts that show it live. */
+  liveToolOutput?: boolean;
   allowedTools?: string[];
   /**
    * Strict gate for embedded callers (workflow agent nodes): `allowedTools` then only restricts which tools may
@@ -323,8 +325,6 @@ interface LoopParams {
     /** Assign known text blocks to components (a skill's instructions and arguments, for example). */
     claimText?: TextClaim;
   };
-  /** Forward throttled `run_command` output via `tool_output` events. */
-  liveToolOutput?: boolean;
 }
 
 /** Instruction for compaction summaries; shared with the manual `/compact` command. */

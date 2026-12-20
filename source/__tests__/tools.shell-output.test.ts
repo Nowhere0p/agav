@@ -495,6 +495,27 @@ describe("sandbox streaming option", () => {
     });
   });
 
+  it("caps the live line it reports, whole or still arriving", async () => {
+    vi.mocked(spawn).mockImplementationOnce((() => {
+      const child = new EventEmitter() as any;
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = vi.fn();
+      queueMicrotask(() => {
+        child.stdout.write(`${"a".repeat(2000)}\n`);
+        child.stdout.write("b".repeat(300));
+        child.stdout.write("b".repeat(300));
+        child.emit("close", 0, null);
+      });
+      return child;
+    }) as typeof spawn);
+
+    const lines: string[] = [];
+    const result = await shellTool.execute({ command: "build", sandbox: "none" }, { onOutput: (line) => lines.push(line) });
+    expect(lines).toEqual(["a".repeat(512), "b".repeat(300), "b".repeat(512)]);
+    expect(result.output).toBe(`${"a".repeat(2000)}\n${"b".repeat(600)}`);
+  });
+
   it("does not invoke onOutput when a command produces no visible output", async () => {
     vi.mocked(spawn).mockImplementationOnce((() => {
       const child = new EventEmitter() as any;

@@ -21,6 +21,8 @@ const MAX_OUTPUT = 40_000;
 const PREVIEW_HALF = 19_000;
 const MAX_LOG_BYTES = 16 * 1024 * 1024;
 const MAX_LIVE_LINE_BUFFER = 4096;
+/** Longest live line sent to the UI: it is drawn on one row, so more only adds state. */
+const MAX_LIVE_LINE_LENGTH = 512;
 
 function utf8Prefix(buffer: Buffer, bytes: number): string {
   // Streaming decode omits an incomplete final codepoint rather than replacing it.
@@ -54,23 +56,24 @@ class ShellOutput {
     this.liveEnabled = false;
   }
 
+  /**
+   * Report the latest non-empty line of output. A line still in progress is kept per
+   * stream and joined with the next chunk; `\r` ends a line too, so a progress bar
+   * shows its latest state. Only the start of an overlong line is kept, and the line
+   * sent is capped, since it is drawn on a single row.
+   */
   private emitLiveLine(text: string, stream: "stdout" | "stderr"): void {
     if (!this.onLine || !this.liveEnabled) return;
-    const budget = MAX_LIVE_LINE_BUFFER * 2;
-    const combined = text.length >= budget
-      ? text.slice(-budget)
-      : (this.lineBuffers[stream] + text).slice(-budget);
-    const parts = combined.split(/[\r\n]/);
-    this.lineBuffers[stream] = parts.at(-1)!.slice(0, MAX_LIVE_LINE_BUFFER);
+    const parts = (this.lineBuffers[stream] + text).split(/[\r\n]/);
+    this.lineBuffers[stream] = parts[parts.length - 1]!.slice(0, MAX_LIVE_LINE_BUFFER);
     for (let i = parts.length - 1; i >= 0; i--) {
-      const cleaned = sanitizeLiveOutputLine(parts[i]!);
-      if (cleaned) {
-        if (cleaned !== this.lastEmittedLine) {
-          this.lastEmittedLine = cleaned;
-          this.onLine(cleaned);
-        }
-        break;
+      const line = sanitizeLiveOutputLine(parts[i]!.slice(0, MAX_LIVE_LINE_BUFFER)).slice(0, MAX_LIVE_LINE_LENGTH);
+      if (!line) continue;
+      if (line !== this.lastEmittedLine) {
+        this.lastEmittedLine = line;
+        this.onLine(line);
       }
+      return;
     }
   }
 
